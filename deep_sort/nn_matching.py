@@ -28,6 +28,18 @@ def _pdist(a, b):
     return r2
 
 
+def _unit_rows(features):
+    """Normalize finite, nonzero rows without squaring the original scale."""
+    rows = np.asarray(features)
+    scale = np.max(np.abs(rows), axis=1)
+    valid = np.isfinite(scale) & (scale > 0)
+    # Keep invalid rows out of both divisions and the dot product.
+    scaled = np.where(valid[:, None], rows, 0) / np.where(
+        valid, scale, 1)[:, None]
+    norms = np.linalg.norm(scaled, axis=1)
+    return scaled / np.where(valid, norms, 1)[:, None], valid
+
+
 def _cosine_distance(a, b, data_is_normalized=False):
     """Compute pair-wise cosine distance between points in `a` and `b`.
 
@@ -45,13 +57,18 @@ def _cosine_distance(a, b, data_is_normalized=False):
     -------
     ndarray
         Returns a matrix of size len(a), len(b) such that eleement (i, j)
-        contains the squared distance between `a[i]` and `b[j]`.
+        contains the cosine distance between `a[i]` and `b[j]`.
+        Rows with no finite direction have infinite distance.
 
     """
-    if not data_is_normalized:
-        a = np.asarray(a) / np.linalg.norm(a, axis=1, keepdims=True)
-        b = np.asarray(b) / np.linalg.norm(b, axis=1, keepdims=True)
-    return 1. - np.dot(a, b.T)
+    if data_is_normalized:
+        return 1. - np.dot(a, b.T)
+    a, valid_a = _unit_rows(a)
+    b, valid_b = _unit_rows(b)
+    distances = 1. - np.dot(a, b.T)
+    distances[~valid_a, :] = np.inf
+    distances[:, ~valid_b] = np.inf
+    return distances
 
 
 def _nn_euclidean_distance(x, y):
@@ -92,6 +109,8 @@ def _nn_cosine_distance(x, y):
         smallest cosine distance to a sample in `x`.
 
     """
+    if not len(x) or not len(y):
+        return np.full(len(y), np.inf)
     distances = _cosine_distance(x, y)
     return distances.min(axis=0)
 
@@ -148,7 +167,13 @@ class NearestNeighborDistanceMetric(object):
 
         """
         for feature, target in zip(features, targets):
-            self.samples.setdefault(target, []).append(feature)
+            samples = self.samples.setdefault(target, [])
+            # An IoU match can supply a missing appearance descriptor.
+            # Keep the target, but do not evict useful gallery entries.
+            if self._metric is _nn_cosine_distance and (
+                    not np.all(np.isfinite(feature)) or not np.any(feature)):
+                continue
+            samples.append(feature)
             if self.budget is not None:
                 self.samples[target] = self.samples[target][-self.budget:]
         self.samples = {k: self.samples[k] for k in active_targets}
@@ -167,8 +192,9 @@ class NearestNeighborDistanceMetric(object):
         -------
         ndarray
             Returns a cost matrix of shape len(targets), len(features), where
-            element (i, j) contains the closest squared distance between
-            `targets[i]` and `features[j]`.
+            element (i, j) contains the closest distance between
+            `targets[i]` and `features[j]`. Missing cosine directions have
+            infinite cost so the matching cascade can reject them.
 
         """
         cost_matrix = np.zeros((len(targets), len(features)))
